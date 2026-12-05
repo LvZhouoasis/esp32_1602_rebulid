@@ -3,7 +3,7 @@ import os
 import sys
 
 # 应用版本号
-PROJECT_VERSION = "1.1.0"
+PROJECT_VERSION = "2.0.0"
 IS_RELEASE_MODE = False
 IS_DEVELOPER_TEST = True
 
