@@ -50,7 +50,6 @@ ButtonCallbacks s_callbacks = {};
 portMUX_TYPE s_stateMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE s_cbMux = portMUX_INITIALIZER_UNLOCKED;
 QueueHandle_t s_eventQueue = nullptr;
-QueueHandle_t s_progressQueue[BTN_COUNT] = {};
 volatile bool s_stopRequested = false;
 TaskHandle_t s_scanTaskHandle = nullptr;
 TaskHandle_t s_handleTaskHandle = nullptr;
@@ -66,19 +65,10 @@ bool isValidId(ButtonId id)
 
 void pushEvent(BtnEventType type, ButtonId id, uint8_t percent = 0)
 {
-    const BtnEvent ev{ type, id, percent };
-
-    // LongProgress 高频事件走独立单槽邮箱（xQueueOverwrite 覆盖写），只保留最新进度，
-    // 避免灌满语义事件队列导致 LongComplete/ShortPress/Release 被丢弃
-    if (type == BtnEventType::LongProgress) {
-        const int idx = static_cast<int>(id);
-        if (idx >= 0 && idx < BTN_COUNT && s_progressQueue[idx] != nullptr) {
-            xQueueOverwrite(s_progressQueue[idx], &ev);
-        }
+    if (s_eventQueue == nullptr) {
         return;
     }
-
-    if (s_eventQueue == nullptr) {return;}
+    const BtnEvent ev{ type, id, percent };
     if (xQueueSend(s_eventQueue, &ev, 0) != pdTRUE) {
         LOG_BUTTON_WARN("event queue full, dropping type=%d id=%d",
                         static_cast<int>(type), static_cast<int>(id));
@@ -117,15 +107,120 @@ void dispatchEvent(const BtnEvent& ev)
     }
 }
 
-void scanButtonsTask(void* pvParameters)
+void buttonOnRisingEdge(ButtonRuntime& b, int64_t now)
 {
-    (void)pvParameters;
-    LOG_BUTTON_DEBUG("scanButtonsTask started");
+    b.pressStartUs = now;
+    b.pressConfirmed = false;
+    b.longStarted = false;
+    b.longCompleted = false;
+    b.releasePending = false;
+    b.lastProgressPercent = -1;
+}
 
+void buttonPollHeldEmitEvents(ButtonRuntime& b, int64_t now, BtnEvent* evs, int& evCount)
+{
+    const ButtonId id = static_cast<ButtonId>(&b - s_buttons);
     const int64_t debounceUs = static_cast<int64_t>(s_cfg.debounceMs) * 1000;
     const int64_t longStartUs = static_cast<int64_t>(s_cfg.longPressStartMs) * 1000;
     const int64_t longCompleteUs = static_cast<int64_t>(s_cfg.longPressCompleteMs) * 1000;
     const int64_t progressWindowUs = longCompleteUs - longStartUs;
+
+    b.releasePending = false;
+    const int64_t heldUs = now - b.pressStartUs;
+
+    bool becamePressed = false;
+    portENTER_CRITICAL(&s_stateMux);
+    if (!b.pressed && !b.suppressUntilRelease && heldUs >= debounceUs) {
+        b.pressed = true;
+        becamePressed = true;
+    }
+    portEXIT_CRITICAL(&s_stateMux);
+    if (becamePressed) {
+        b.pressConfirmed = true;
+        evs[evCount++] = BtnEvent{ BtnEventType::Press, id, 0 };
+    }
+
+    if (!b.longStarted && b.pressed && heldUs >= longStartUs) {
+        b.longStarted = true;
+        evs[evCount++] = BtnEvent{ BtnEventType::LongStart, id, 0 };
+    }
+
+    if (b.longStarted && !b.longCompleted) {
+        if (heldUs >= longCompleteUs) {
+            b.longCompleted = true;
+            evs[evCount++] = BtnEvent{ BtnEventType::LongComplete, id, 100 };
+        } else {
+            int percent = 100;
+            if (progressWindowUs > 0) {
+                const int64_t progressUs = heldUs - longStartUs;
+                percent = static_cast<int>((progressUs * 100) / progressWindowUs);
+                if (percent < 0) percent = 0;
+                if (percent > 100) percent = 100;
+            }
+            if (percent != b.lastProgressPercent) {
+                b.lastProgressPercent = percent;
+                if (evCount < 3) {
+                    evs[evCount++] = BtnEvent{ BtnEventType::LongProgress, id,
+                                               static_cast<uint8_t>(percent) };
+                }
+            }
+        }
+    }
+}
+
+void buttonPollReleaseEmitEvents(ButtonRuntime& b, int64_t now, BtnEvent* evs, int& evCount)
+{
+    const ButtonId id = static_cast<ButtonId>(&b - s_buttons);
+    const int64_t debounceUs = static_cast<int64_t>(s_cfg.debounceMs) * 1000;
+
+    bool prevRawLevel;
+    portENTER_CRITICAL(&s_stateMux);
+    prevRawLevel = b.lastRawLevel;
+    portEXIT_CRITICAL(&s_stateMux);
+
+    if (prevRawLevel) {
+        // 下降沿：进入释放去抖窗口，防止接触毛刺导致一次按压触发两次
+        b.releasePending = true;
+        b.releaseStartUs = now;
+    }
+
+    if (b.releasePending && (now - b.releaseStartUs) >= debounceUs) {
+        b.releasePending = false;
+        b.suppressUntilRelease = false;
+
+        // 语义事件先于 Release：扫描任务内同步触发语义动作，KEY_STOP 由处理任务异步上报
+        bool wasPressed = false;
+        portENTER_CRITICAL(&s_stateMux);
+        wasPressed = b.pressed;
+        b.pressed = false;
+        portEXIT_CRITICAL(&s_stateMux);
+
+        if (b.longCompleted) {
+            if (wasPressed) {
+                evs[evCount++] = BtnEvent{ BtnEventType::Release, id, 0 };
+            }
+        } else if (b.longStarted) {
+            evs[evCount++] = BtnEvent{ BtnEventType::LongCancel, id, 0 };
+            if (wasPressed) {
+                evs[evCount++] = BtnEvent{ BtnEventType::Release, id, 0 };
+            }
+        } else if (b.pressConfirmed) {
+            evs[evCount++] = BtnEvent{ BtnEventType::ShortPress, id, 0 };
+            if (wasPressed) {
+                evs[evCount++] = BtnEvent{ BtnEventType::Release, id, 0 };
+            }
+        }
+
+        b.pressConfirmed = false;
+        b.longStarted = false;
+        b.longCompleted = false;
+    }
+}
+
+void scanButtonsTask(void* pvParameters)
+{
+    (void)pvParameters;
+    LOG_BUTTON_DEBUG("scanButtonsTask started");
 
     while (!s_stopRequested) {
         const int64_t now = esp_timer_get_time();
@@ -137,103 +232,27 @@ void scanButtonsTask(void* pvParameters)
             }
 
             const bool level = (gpio_get_level(static_cast<gpio_num_t>(b.pin)) != 0);
-            const ButtonId id = static_cast<ButtonId>(i);
             BtnEvent evs[3];
             int evCount = 0;
 
-            if (level && !b.lastRawLevel) {
-                b.pressStartUs = now;
-                b.pressConfirmed = false;
-                b.longStarted = false;
-                b.longCompleted = false;
-                b.releasePending = false;
-                b.lastProgressPercent = -1;
+            bool prevRawLevel;
+            portENTER_CRITICAL(&s_stateMux);
+            prevRawLevel = b.lastRawLevel;
+            portEXIT_CRITICAL(&s_stateMux);
+
+            if (level && !prevRawLevel) {
+                buttonOnRisingEdge(b, now);
             }
 
             if (level) {
-                b.releasePending = false;
-                const int64_t heldUs = now - b.pressStartUs;
-
-                bool becamePressed = false;
-                portENTER_CRITICAL(&s_stateMux);
-                if (!b.pressed && !b.suppressUntilRelease && heldUs >= debounceUs) {
-                    b.pressed = true;
-                    becamePressed = true;
-                }
-                portEXIT_CRITICAL(&s_stateMux);
-                if (becamePressed) {
-                    b.pressConfirmed = true;
-                    evs[evCount++] = BtnEvent{ BtnEventType::Press, id, 0 };
-                }
-
-                if (!b.longStarted && b.pressed && heldUs >= longStartUs) {
-                    b.longStarted = true;
-                    evs[evCount++] = BtnEvent{ BtnEventType::LongStart, id, 0 };
-                }
-
-                if (b.longStarted && !b.longCompleted) {
-                    if (heldUs >= longCompleteUs) {
-                        b.longCompleted = true;
-                        evs[evCount++] = BtnEvent{ BtnEventType::LongComplete, id, 100 };
-                    } else {
-                        int percent = 100;
-                        if (progressWindowUs > 0) {
-                            const int64_t progressUs = heldUs - longStartUs;
-                            percent = static_cast<int>((progressUs * 100) / progressWindowUs);
-                            if (percent < 0) percent = 0;
-                            if (percent > 100) percent = 100;
-                        }
-                        if (percent != b.lastProgressPercent) {
-                            b.lastProgressPercent = percent;
-                            if (evCount < 3) {
-                                evs[evCount++] = BtnEvent{ BtnEventType::LongProgress, id,
-                                                           static_cast<uint8_t>(percent) };
-                            }
-                        }
-                    }
-                }
+                buttonPollHeldEmitEvents(b, now, evs, evCount);
             } else {
-                if (b.lastRawLevel) {
-                    // 下降沿：进入释放去抖窗口，防止接触毛刺导致一次按压触发两次
-                    b.releasePending = true;
-                    b.releaseStartUs = now;
-                }
-
-                if (b.releasePending && (now - b.releaseStartUs) >= debounceUs) {
-                    b.releasePending = false;
-                    const bool wasSuppressed = b.suppressUntilRelease;
-                    b.suppressUntilRelease = false;
-
-                    // 语义事件先于 Release：KEY_STOP 由处理任务异步上报
-                    bool wasPressed = false;
-                    portENTER_CRITICAL(&s_stateMux);
-                    wasPressed = b.pressed;
-                    b.pressed = false;
-                    portEXIT_CRITICAL(&s_stateMux);
-
-                    if (b.longCompleted) {
-                        if (wasPressed) {
-                            evs[evCount++] = BtnEvent{ BtnEventType::Release, id, 0 };
-                        }
-                    } else if (b.longStarted) {
-                        evs[evCount++] = BtnEvent{ BtnEventType::LongCancel, id, 0 };
-                        if (wasPressed) {
-                            evs[evCount++] = BtnEvent{ BtnEventType::Release, id, 0 };
-                        }
-                    } else if (b.pressConfirmed && !wasSuppressed) {
-                        evs[evCount++] = BtnEvent{ BtnEventType::ShortPress, id, 0 };
-                        if (wasPressed) {
-                            evs[evCount++] = BtnEvent{ BtnEventType::Release, id, 0 };
-                        }
-                    }
-
-                    b.pressConfirmed = false;
-                    b.longStarted = false;
-                    b.longCompleted = false;
-                }
+                buttonPollReleaseEmitEvents(b, now, evs, evCount);
             }
 
+            portENTER_CRITICAL(&s_stateMux);
             b.lastRawLevel = level;
+            portEXIT_CRITICAL(&s_stateMux);
 
             for (int e = 0; e < evCount; ++e) {
                 pushEvent(evs[e].type, evs[e].id, evs[e].percent);
@@ -254,15 +273,6 @@ void handleButtonsTask(void* pvParameters)
     LOG_BUTTON_DEBUG("handleButtonsTask started");
 
     while (!s_stopRequested) {
-        // 先取各按键最新 LongProgress（单槽覆盖，不排队），再阻塞等语义事件
-        for (int i = 0; i < BTN_COUNT; ++i) {
-            BtnEvent pev{};
-            if (s_progressQueue[i] != nullptr &&
-                xQueueReceive(s_progressQueue[i], &pev, 0) == pdTRUE) {
-                dispatchEvent(pev);
-            }
-        }
-
         BtnEvent ev{};
         if (xQueueReceive(s_eventQueue, &ev, pdMS_TO_TICKS(50)) == pdTRUE) {
             dispatchEvent(ev);
@@ -318,16 +328,6 @@ void initButtonsPin(const ButtonConfig& cfg)
 
 void startButtonTask()
 {
-    // buttonRequestStop 后旧任务可能尚未退出，句柄仍非空会误判“已在运行”而直接返回，
-    // 随后旧任务退出导致扫描/处理任务彻底丢失，这里先等旧任务真正退出再重建
-    if (s_stopRequested) {
-        const int64_t deadlineUs = esp_timer_get_time() + 1000 * 1000;
-        while ((s_scanTaskHandle != nullptr || s_handleTaskHandle != nullptr) &&
-               esp_timer_get_time() < deadlineUs) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-    }
-
     // 两个任务分别判空补建：半失败（scan 成功 handle 失败）后可重试，不被短路
     if (s_scanTaskHandle != nullptr && s_handleTaskHandle != nullptr) {
         LOG_BUTTON_WARN("button tasks already started");
@@ -339,17 +339,6 @@ void startButtonTask()
         if (s_eventQueue == nullptr) {
             LOG_BUTTON_ERROR("event queue create failed");
             return;
-        }
-    }
-
-    // LongProgress 单槽邮箱：每键深度 1，覆盖写，只保留最新进度
-    for (int i = 0; i < BTN_COUNT; ++i) {
-        if (s_progressQueue[i] == nullptr) {
-            s_progressQueue[i] = xQueueCreate(1, sizeof(BtnEvent));
-            if (s_progressQueue[i] == nullptr) {
-                LOG_BUTTON_ERROR("progress queue create failed");
-                return;
-            }
         }
     }
 
@@ -422,8 +411,6 @@ void globalButtonDelay(uint32_t delayMs)
         if (s_buttons[i].pressed || s_buttons[i].lastRawLevel) {
             s_buttons[i].suppressUntilRelease = true;
             s_buttons[i].pressed = false;
-            s_buttons[i].pressConfirmed = false; // 防止松开时误发 ShortPress
-            s_buttons[i].longStarted = false;    // 防止抑制期内误发 LongComplete
         }
     }
     portEXIT_CRITICAL(&s_stateMux);
@@ -431,7 +418,9 @@ void globalButtonDelay(uint32_t delayMs)
 
 const char* buttonLabel(ButtonId id)
 {
-    if (!isValidId(id)) {return "?";}
+    if (!isValidId(id)) {
+        return "?";
+    }
     return kLabels[id];
 }
 

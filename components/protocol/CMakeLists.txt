@@ -1,5 +1,3 @@
-idf_component_register(
-    SRCS "protocol.cpp"
-    INCLUDE_DIRS "include"
-    REQUIRES logger esp_system
-)
+idf_component_register(SRCS "protocol.cpp"
+                       INCLUDE_DIRS "include"
+                       REQUIRES logger esp_system)

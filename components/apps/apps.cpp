@@ -9,8 +9,7 @@
 
 namespace {
 
-// { 名字, 动作函数, 跳转状态 }
-// 主菜单
+// 主菜单（大创精简版：去掉天气、Bad Apple）
 const MenuItem mainMenuItems[] = {
     {"Wireless Screen",     enterWirelessScreenInterface, MENU_NONE},
     APP_MENU_ITEM("Clock",     enterClockInterface, false),
@@ -19,7 +18,7 @@ const MenuItem mainMenuItems[] = {
     {"About",               nullptr, MENU_ABOUT}
 };
 
-// 设置菜单
+// 设置菜单（去掉 Web Setting、Auto Bright、Reset fuel IC）
 const MenuItem settingsMenuItems[] = {
     {"WiFi Config",     nullptr, MENU_WIFI_CONFIG},
     {"Sound FX",        _toggleSoundEffects, MENU_NONE},

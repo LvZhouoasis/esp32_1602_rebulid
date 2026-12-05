@@ -1,5 +1,13 @@
 #pragma once
 
-bool configStoreInit();  // 初始化 NVS 分区
-bool configStoreSaveSoundEffects(bool enabled);  // 存音效开关（写进 Flash）
-bool configStoreLoadSoundEffects(bool& enabled);  // 读音效开关（从 Flash 读出来）
+/**
+ * @file config_store.h
+ * @brief 配置存储：基于 NVS 的键值持久化（ESP-IDF 官方方案）
+ *
+ * 设置项以键值对形式存入 NVS，
+ * 无文件系统、无解析器、无外部依赖。
+ */
+
+bool configStoreInit();
+bool configStoreSaveSoundEffects(bool enabled);
+bool configStoreLoadSoundEffects(bool& enabled);
