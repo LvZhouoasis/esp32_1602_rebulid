@@ -1,7 +1,23 @@
-.pio
-.vscode
-compile_commands.json
-bad apple.mid
-bad_apple_notes.txt
-settings.json
-docs
+# ESP-IDF build output
+build/
+managed_components/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+
+# NVS / flash dumps
+*.bin
+!data/*.bin
+
+# Temporary
+*.tmp
+*.bak
